@@ -18,6 +18,8 @@ import logging
 import os
 import socket
 import threading
+import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Final
 
@@ -31,6 +33,7 @@ from vision import FaceDetector, FaceRecognizer
 HOST: Final = os.environ.get("VERITAG_HOST", "127.0.0.1")  # Must match the client's IP
 PORT: Final = int(os.environ.get("VERITAG_PORT", "5000"))
 CLIENT_TIMEOUT: Final = float(os.environ.get("VERITAG_CLIENT_TIMEOUT", "120"))
+ACTIVE_TIMEOUT: Final = float(os.environ.get("VERITAG_ACTIVE_TIMEOUT", "300"))
 
 ROOT: Final = Path(__file__).resolve().parent.parent
 DATA_DIR: Final = ROOT / "data"
@@ -49,6 +52,12 @@ _models_lock = threading.Lock()
 
 _database: DatabaseHandler | None = None
 _database_lock = threading.Lock()
+
+# Users currently signed in on a launcher, keyed by user ID with the epoch
+# time of their last heartbeat.  In-memory on purpose: restarting the server
+# clears all sessions.
+_active_users: dict[int, float] = {}
+_active_lock = threading.Lock()
 
 
 def get_database() -> DatabaseHandler:
@@ -107,6 +116,25 @@ def extract_embedding(image: np.ndarray) -> np.ndarray | None:
 def _fail(message: str) -> dict[str, Any]:
     """Build a standard failure response."""
     return {"ok": False, "message": message}
+
+
+def _prune_active(now: float) -> None:
+    """Remove sessions that have not sent a heartbeat within ACTIVE_TIMEOUT."""
+    for user_id, last_seen in list(_active_users.items()):
+        if now - last_seen > ACTIVE_TIMEOUT:
+            _active_users.pop(user_id, None)
+
+
+def mark_active(user_id: int) -> None:
+    """Record that *user_id* has an active session on the server."""
+    with _active_lock:
+        _active_users[int(user_id)] = time.time()
+
+
+def mark_inactive(user_id: int) -> None:
+    """End the active session for *user_id*, if any."""
+    with _active_lock:
+        _active_users.pop(int(user_id), None)
 
 
 def handle_register(message: dict[str, Any]) -> dict[str, Any]:
@@ -208,6 +236,59 @@ def handle_get_users() -> dict[str, Any]:
     return {"ok": True, "users": users}
 
 
+def handle_get_active_users() -> dict[str, Any]:
+    """Return registered users with a live session, most recently seen first.
+
+    A session is created by ``verify`` and kept alive by ``heartbeat`` requests
+    from the launcher.  It expires automatically after ``ACTIVE_TIMEOUT``
+    seconds so a crashed launcher does not leave a user active forever.
+    """
+    now = time.time()
+    with _active_lock:
+        _prune_active(now)
+        sessions = dict(_active_users)
+
+    users_by_id = {int(user["id"]): user for user in get_database().get_users()}
+    active_users = []
+    for user_id, last_seen in sorted(
+        sessions.items(), key=lambda item: item[1], reverse=True
+    ):
+        user = users_by_id.get(user_id)
+        if user is None:
+            continue
+        active_users.append(
+            {
+                "id": user_id,
+                "name": user["name"],
+                "last_seen": datetime.fromtimestamp(last_seen).strftime("%H:%M:%S"),
+            }
+        )
+    return {"ok": True, "users": active_users}
+
+
+def handle_heartbeat(message: dict[str, Any]) -> dict[str, Any]:
+    """Keep an existing user session alive while their launcher is open."""
+    try:
+        user_id = int(message.get("user_id"))
+    except (TypeError, ValueError):
+        return _fail("Invalid heartbeat request.")
+    if get_database().get_user(user_id) is None:
+        return _fail("Unknown user identifier.")
+    mark_active(user_id)
+    return {"ok": True}
+
+
+def handle_logout(message: dict[str, Any]) -> dict[str, Any]:
+    """End a user's active session when they leave the drawing screen."""
+    try:
+        user_id = int(message.get("user_id"))
+    except (TypeError, ValueError):
+        return _fail("Invalid logout request.")
+    mark_inactive(user_id)
+    get_database().add_log(user_id, "logout", "Left the drawing screen")
+    return {"ok": True, "message": "Signed out."}
+
+
 def handle_verify(message: dict[str, Any]) -> dict[str, Any]:
     """Verify that a recognized face ID matches the scanned AprilTag ID.
 
@@ -239,6 +320,7 @@ def handle_verify(message: dict[str, Any]) -> dict[str, Any]:
         return _fail("No registered user has that ID.")
 
     database.add_log(face_id, "login", "Face and AprilTag matched")
+    mark_active(face_id)
     logger.info("Access granted to %s (ID %s)", user["name"], face_id)
     return {
         "ok": True,
@@ -268,6 +350,12 @@ def _dispatch(message: dict[str, Any]) -> dict[str, Any]:
             return handle_get_users()
         if action == "verify":
             return handle_verify(message)
+        if action == "get_active_users":
+            return handle_get_active_users()
+        if action == "heartbeat":
+            return handle_heartbeat(message)
+        if action == "logout":
+            return handle_logout(message)
     except Exception:
         # A bug in one request must not take down the client thread silently.
         logger.exception("Unhandled error while processing action %r", action)

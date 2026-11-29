@@ -3,8 +3,9 @@
 This script is launched by ``interface.py`` after the user presses *Login*.
 It recognises registered faces, detects AprilTags, and asks the server to
 verify that the face ID and tag ID match.  A successful verification opens
-the success window and exits with code ``0``; cancelling with ``Q`` exits with
-code ``1`` so the launcher can be shown again.
+the success window, prints the authenticated user as a ``VERITAG_AUTH:`` line
+on stdout for the launcher, and exits with code ``0``; cancelling with ``Q``
+exits with code ``1`` so the launcher can be shown again.
 
 All heavy lifting is delegated to :mod:`vision`, which keeps this module
 focused on the login workflow.
@@ -13,6 +14,7 @@ focused on the login workflow.
 from __future__ import annotations
 
 import base64
+import json
 import os
 import sys
 import time
@@ -41,6 +43,7 @@ RECOGNITION_THRESHOLD: Final = 0.363
 REAPPEAR_SECONDS: Final = 2.0
 UNKNOWN_COOLDOWN: Final = 3.0
 VERIFY_INTERVAL: Final = 2.0
+AUTH_PREFIX: Final = "VERITAG_AUTH:"
 
 HOST: Final = os.environ.get("VERITAG_HOST", "127.0.0.1")
 PORT: Final = int(os.environ.get("VERITAG_PORT", "5000"))
@@ -204,6 +207,7 @@ def main() -> int:
     previous_tag_ids: set[int] = set()
     last_verify_time = 0.0
     success_name: str | None = None
+    success_id: int | None = None
 
     try:
         while True:
@@ -235,7 +239,7 @@ def main() -> int:
                     )
 
                     if best_id is not None and best_name is not None:
-                        label = f"{best_name} (#{best_id}) ({best_score:.2f})"
+                        label = f"{best_name} ({best_score:.2f})"
                         color = GREEN
                         recognized_id = best_id
                         recognized_name = best_name
@@ -328,6 +332,7 @@ def main() -> int:
                     print(f"[AUTH] Could not reach server: {exc}")
                 else:
                     if response.get("ok"):
+                        success_id = recognized_id
                         success_name = str(
                             response.get("name", recognized_name or "")
                         )
@@ -362,8 +367,14 @@ def main() -> int:
         cv2.waitKey(1)
         print("Camera closed.")
 
-    if success_name:
+    if success_name and success_id is not None:
         show_success_window(success_name)
+        # interface.py reads this line from our stdout after the process exits
+        # so it can build the drawing screen for the user who logged in.
+        print(
+            f"{AUTH_PREFIX}{json.dumps({'id': success_id, 'name': success_name})}",
+            flush=True,
+        )
         return 0
 
     # Camera was closed without a successful login: let the launcher reopen.

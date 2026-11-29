@@ -50,11 +50,17 @@ Start the client in another terminal:
 ```
 
 Or in VS Code, choose **Run VeriTag (Server + Client)** in the Run and Debug
-panel and press Run. Press `q` in the camera window to cancel; a successful
-login closes the launcher.
+panel and press Run. Press `q` in the camera window to cancel; after a
+successful login, close the success window to open the FTC trajectory drawing
+screen.
 
 Register a user from the launcher's **Register Account** screen. The ID must
 be the same integer encoded in that user's AprilTag.
+
+The drawing screen shows a list of users currently active on the server on
+the left and an editable field on the right. A session starts when a user
+verifies successfully, stays alive while the drawing screen sends heartbeats,
+and ends on **Back**, app close, or after `VERITAG_ACTIVE_TIMEOUT` seconds.
 
 ## Encryption (optional)
 
@@ -81,6 +87,7 @@ Environment variables:
 | `VERITAG_KEY` | unset | Enables AES-GCM on both ends |
 | `VERITAG_DB` | `data/veritag.db` | Server database path |
 | `VERITAG_CLIENT_TIMEOUT` | `120` | Idle client timeout in seconds |
+| `VERITAG_ACTIVE_TIMEOUT` | `300` | How long a login stays "active" without a heartbeat |
 | `VERITAG_LOG_LEVEL` | `INFO` | Server log level |
 
 ## Security design
