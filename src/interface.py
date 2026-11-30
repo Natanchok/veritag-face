@@ -1,8 +1,9 @@
 import base64
-from concurrent.futures import process
+import json
 import os
 import subprocess
 import sys
+import threading
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, font as tkfont
@@ -13,6 +14,7 @@ from protocol import request
 BASE_DIR = Path(__file__).parent.resolve()
 ROOT = BASE_DIR.parent
 COMBINED_SCRIPT = BASE_DIR / "combined.py"
+FIELD_IMAGE = ROOT / "data" / "Field.png"
 
 HOST = os.environ.get("VERITAG_HOST", "127.0.0.1")
 PORT = int(os.environ.get("VERITAG_PORT", "5000"))
@@ -23,6 +25,21 @@ else:
     VENV_PYTHON = ROOT / ".venv" / "bin" / "python"
 
 ALLOWED_PHOTO_SUFFIXES = {".jpg", ".jpeg", ".png"}
+AUTH_PREFIX = "VERITAG_AUTH:"
+
+
+def parse_auth_line(line: str) -> dict[str, object] | None:
+    """Extract the authenticated user from a combined.py stdout line."""
+    if not line.startswith(AUTH_PREFIX):
+        return None
+    try:
+        payload = json.loads(line[len(AUTH_PREFIX):])
+        user_id = int(payload["id"])
+        name = str(payload["name"]).strip()
+    except (ValueError, TypeError, KeyError, json.JSONDecodeError):
+        return None
+    return {"id": user_id, "name": name} if name else None
+
 
 # --- Palette ---
 BG = "#0d0f14"
@@ -142,14 +159,32 @@ def launch_script(status_var):
         process = subprocess.Popen(
             [python_exe, str(COMBINED_SCRIPT)],
             cwd=str(COMBINED_SCRIPT.parent),
+            stdout=subprocess.PIPE,
+            bufsize=1,
+            text=True,
         )
-        status_var.set("Running combined.py")
-        print(f"Launched {COMBINED_SCRIPT.name} successfully.")
-        return process
     except Exception as e:
         status_var.set("Failed to launch combined.py")
         print(f"Error launching script: {e}")
-        return None
+        return None, None
+
+    # combined.py prints progress for every frame, so drain its stdout in a
+    # thread; an unread pipe would eventually block the camera process.
+    auth = {"user": None}
+
+    def read_output():
+        assert process.stdout is not None
+        for line in process.stdout:
+            print(line, end="")
+            parsed = parse_auth_line(line.strip())
+            if parsed is not None:
+                auth["user"] = parsed
+
+    threading.Thread(target=read_output, name="veritag-stdout", daemon=True).start()
+
+    status_var.set("Running combined.py")
+    print(f"Launched {COMBINED_SCRIPT.name} successfully.")
+    return process, auth
 
 
 def main():
@@ -222,7 +257,7 @@ def main():
         width=220, height=52, font=(ui_font, 12, "bold"),
     ).pack(side="left", padx=(0, 14))
     RoundedButton(
-        welcome_actions, "Close", root.destroy,
+        welcome_actions, "Close", lambda: shutdown(),
         width=120, height=52,
         fill=GHOST, hover=GHOST_HOVER, press=GHOST_PRESS,
         fg=TEXT, font=(ui_font, 12, "bold"),
@@ -242,26 +277,36 @@ def main():
                            font=(mono_font, 10), bg=CARD, fg=MUTED)
     menu_status.pack(anchor="w", pady=(18, 0))
 
-    def watch_combined(process):
-        """Wait for combined.py to exit, then switch screens on successful login."""
+    def watch_combined(process, auth):
+        """Wait for combined.py, then open FTC for the verified user."""
         if process.poll() is None:
-            root.after(150, watch_combined, process)
+            root.after(150, watch_combined, process, auth)
             return
 
-        if process.returncode == 0:
-            # 1. Bring root launcher back on screen
-            root.deiconify()
-            root.attributes("-fullscreen", True)
-        
-            # 2. Transition directly to your new FTC Trajectory screen!
-            show(FTC)
-            return
+        # The process has exited; give the stdout reader a moment to consume
+        # the final VERITAG_AUTH line before we decide what happened.
+        process.wait()
+        for reader in threading.enumerate():
+            if reader.name == "veritag-stdout":
+                reader.join(timeout=1)
+                break
 
-         # Cancelled or failed: restore launcher back to menu
         root.deiconify()
         root.attributes("-fullscreen", True)
-        menu_status.configure(fg=MUTED)
-        menu_status_var.set("Recognition cancelled.")
+        root.lift()
+        root.focus_force()
+
+        user = auth["user"]
+        if process.returncode == 0 and user is not None:
+            enter_ftc(int(user["id"]), str(user["name"]))
+            return
+
+        show(menu)
+        menu_status.configure(fg=ACCENT)
+        if process.returncode != 0:
+            menu_status_var.set("Recognition cancelled.")
+        else:
+            menu_status_var.set("Login succeeded but no user was reported.")
 
     def handle_login():
         try:
@@ -276,7 +321,7 @@ def main():
             menu_status_var.set("No registered users. Register a face first.")
             return
 
-        process = launch_script(menu_status_var)
+        process, auth = launch_script(menu_status_var)
         if process is None:
             menu_status.configure(fg=ACCENT)
             return
@@ -284,7 +329,7 @@ def main():
         # Hide the launcher while the camera/success window is on screen.
         menu_status.configure(fg=SUCCESS)
         root.withdraw()
-        watch_combined(process)
+        watch_combined(process, auth)
 
     menu_actions = tk.Frame(menu, bg=CARD)
     menu_actions.pack(side="bottom")
@@ -408,44 +453,216 @@ def main():
         fg=TEXT, font=(ui_font, 12, "bold"),
     ).pack(side="left")
 
-# ---------- After login FTC Field Drawing ----------------
+    # ---------------- FTC trajectory drawing (after login) ----------------
     FTC = make_screen()
-    build_header(FTC, "FTC Trajectory Planner", on_back=lambda: show(menu))
+    ftc_state = {
+        "listbox": None,
+        "canvas": None,
+        "strokes": [],
+        "drawing": False,
+        "last": None,
+        "job": None,
+        "field_image": None,
+    }
+    current_user = {"id": None, "name": None}
+    pen_color = tk.StringVar(value=ACCENT)
+    ftc_welcome_var = tk.StringVar(value="")
 
-    # Split layout: Left sidebar for active clients, Right area for drawing
+    def draw_field(canvas):
+        """Draw the scaled FTC field image behind the user's strokes."""
+        canvas.delete("field")
+        width, height = canvas.winfo_width(), canvas.winfo_height()
+        if width < 20 or height < 20 or not FIELD_IMAGE.is_file():
+            return
+        try:
+            import cv2
+
+            field = cv2.imread(str(FIELD_IMAGE), cv2.IMREAD_UNCHANGED)
+            if field is None:
+                return
+            scale = min(width / field.shape[1], height / field.shape[0])
+            size = (max(1, int(field.shape[1] * scale)),
+                    max(1, int(field.shape[0] * scale)))
+            interpolation = cv2.INTER_AREA if scale < 1 else cv2.INTER_CUBIC
+            field = cv2.resize(field, size, interpolation=interpolation)
+            ok, encoded = cv2.imencode(".png", field)
+            if not ok:
+                return
+            photo = tk.PhotoImage(
+                data=base64.b64encode(encoded.tobytes()).decode("ascii")
+            )
+        except Exception as exc:
+            print(f"Could not load field image: {exc}")
+            return
+
+        # Keep a reference so Tk does not garbage-collect the image.
+        ftc_state["field_image"] = photo
+        canvas.create_image(width / 2, height / 2, image=photo, tags="field")
+        canvas.tag_lower("field")
+
+    def start_stroke(event):
+        ftc_state["drawing"] = True
+        ftc_state["last"] = (event.x, event.y)
+
+    def extend_stroke(event):
+        if not ftc_state["drawing"]:
+            return
+        canvas = ftc_state["canvas"]
+        last = ftc_state["last"]
+        if canvas is not None and last is not None:
+            item = canvas.create_line(
+                last[0], last[1], event.x, event.y,
+                fill=pen_color.get(), width=3,
+                capstyle="round", smooth=True, tags="stroke",
+            )
+            ftc_state["strokes"].append(item)
+        ftc_state["last"] = (event.x, event.y)
+
+    def end_stroke(_event):
+        ftc_state["drawing"] = False
+        ftc_state["last"] = None
+
+    def undo_stroke():
+        canvas = ftc_state["canvas"]
+        if canvas is not None and ftc_state["strokes"]:
+            canvas.delete(ftc_state["strokes"].pop())
+
+    def clear_strokes():
+        canvas = ftc_state["canvas"]
+        if canvas is not None:
+            canvas.delete("stroke")
+        ftc_state["strokes"].clear()
+
+    def send_logout(user_id):
+        if user_id is None:
+            return
+        try:
+            request(HOST, PORT, {"action": "logout", "user_id": user_id}, timeout=2)
+        except Exception:
+            pass
+
+    def refresh_active_users():
+        """Poll the server's active-user list and keep our session alive."""
+        listbox = ftc_state["listbox"]
+        if listbox is None:
+            return
+        try:
+            if current_user["id"] is not None:
+                request(HOST, PORT, {"action": "heartbeat",
+                                     "user_id": current_user["id"]}, timeout=2)
+            response = request(HOST, PORT, {"action": "get_active_users"}, timeout=2)
+        except Exception:
+            entries = ["Server unavailable"]
+        else:
+            users = response.get("users", []) if response.get("ok") else []
+            entries = [
+                f"🟢  {user['name']} (ID {user['id']}) {user.get('last_seen', '')}"
+                for user in users
+            ] or ["No active users"]
+        listbox.delete(0, tk.END)
+        for entry in entries:
+            listbox.insert(tk.END, entry)
+        ftc_state["job"] = root.after(2000, refresh_active_users)
+
+    def sign_out():
+        """End the session, stop polling, and return to the access menu."""
+        job = ftc_state["job"]
+        if job is not None:
+            root.after_cancel(job)
+        ftc_state["job"] = None
+        ftc_state["listbox"] = None
+        send_logout(current_user["id"])
+        current_user.update(id=None, name=None)
+        show(menu)
+        menu_status.configure(fg=MUTED)
+        menu_status_var.set("Signed out.")
+
+    def shutdown():
+        """Send logout (if signed in) before closing the app."""
+        job = ftc_state["job"]
+        if job is not None:
+            root.after_cancel(job)
+        send_logout(current_user["id"])
+        root.destroy()
+
+    def enter_ftc(user_id, name):
+        """Show the drawing screen for the user who just logged in."""
+        current_user.update(id=user_id, name=name)
+        ftc_welcome_var.set(
+            f"Welcome, {name} (ID {user_id}) — draw a trajectory on the field."
+        )
+        ftc_state["strokes"].clear()
+        ftc_state["drawing"] = False
+        ftc_state["last"] = None
+        show(FTC)
+        root.update_idletasks()
+        draw_field(ftc_canvas)
+        refresh_active_users()
+
+    build_header(FTC, "FTC Trajectory Planner", on_back=sign_out)
+    tk.Label(
+        FTC, textvariable=ftc_welcome_var,
+        font=(ui_font, 11), bg=CARD, fg=MUTED,
+    ).pack(anchor="w", pady=(12, 0))
+
+    # Split layout: left sidebar for active clients, right area for drawing.
     ftc_layout = tk.Frame(FTC, bg=CARD)
     ftc_layout.pack(fill="both", expand=True, pady=(16, 0))
 
-    # --- Left Panel: Active Clients Table ---
     clients_panel = tk.Frame(ftc_layout, bg=GHOST, width=220)
     clients_panel.pack(side="left", fill="y", padx=(0, 16))
     clients_panel.pack_propagate(False)  # Keep fixed width
 
     tk.Label(
         clients_panel, text="Active Users", font=(ui_font, 12, "bold"),
-        bg=GHOST, fg=TEXT
+        bg=GHOST, fg=TEXT,
     ).pack(anchor="w", padx=12, pady=(12, 6))
 
-    # Listbox to show active user names
     clients_listbox = tk.Listbox(
         clients_panel, bg=CARD, fg=TEXT, selectbackground=ACCENT,
         selectforeground="#ffffff", highlightthickness=1,
-        highlightbackground=BORDER, relief="flat", font=(mono_font, 10)
+        highlightbackground=BORDER, relief="flat", font=(mono_font, 10),
+        activestyle="none",
     )
     clients_listbox.pack(fill="both", expand=True, padx=12, pady=(0, 12))
+    ftc_state["listbox"] = clients_listbox
 
-    def update_clients_table(users):
-        """Call this function whenever the server sends an updated list of users."""
-        clients_listbox.delete(0, tk.END)
-        for user in users:
-            clients_listbox.insert(tk.END, f"🟢  {user}")
-
-    # --- Right Panel: Drawing Canvas ---
     canvas_panel = tk.Frame(ftc_layout, bg=CARD)
     canvas_panel.pack(side="right", fill="both", expand=True)
 
-    ftc_canvas = tk.Canvas(canvas_panel, bg=BG, highlightthickness=1, highlightbackground=BORDER)
+    toolbar = tk.Frame(canvas_panel, bg=CARD)
+    toolbar.pack(fill="x", pady=(0, 8))
+    for label, color in (("Red", ACCENT), ("Blue", "#4d9fff"),
+                         ("Green", SUCCESS), ("White", TEXT)):
+        RoundedButton(
+            toolbar, label, lambda c=color: pen_color.set(c),
+            width=54, height=30, radius=8, fill=color,
+            hover=color, press=color,
+            fg=BG if color == TEXT else "#ffffff",
+            font=(ui_font, 9, "bold"),
+        ).pack(side="left", padx=(0, 6))
+    RoundedButton(
+        toolbar, "Undo", undo_stroke, width=64, height=30, radius=8,
+        fill=GHOST, hover=GHOST_HOVER, press=GHOST_PRESS,
+        fg=TEXT, font=(ui_font, 9, "bold"),
+    ).pack(side="left", padx=(0, 6))
+    RoundedButton(
+        toolbar, "Clear", clear_strokes, width=64, height=30, radius=8,
+        fill=GHOST, hover=GHOST_HOVER, press=GHOST_PRESS,
+        fg=TEXT, font=(ui_font, 9, "bold"),
+    ).pack(side="left")
+
+    ftc_canvas = tk.Canvas(
+        canvas_panel, bg="#10241c",
+        highlightthickness=1, highlightbackground=BORDER,
+    )
     ftc_canvas.pack(fill="both", expand=True)
+    ftc_canvas.bind("<Configure>", lambda _: draw_field(ftc_canvas))
+    ftc_canvas.bind("<ButtonPress-1>", start_stroke)
+    ftc_canvas.bind("<B1-Motion>", extend_stroke)
+    ftc_canvas.bind("<ButtonRelease-1>", end_stroke)
+    ftc_state["canvas"] = ftc_canvas
+    draw_field(ftc_canvas)
 
     # ---------------- Responsive card layout ----------------
     def layout(_=None):
@@ -466,9 +683,10 @@ def main():
 
     show(welcome)
 
+    root.protocol("WM_DELETE_WINDOW", shutdown)
     root.bind("<Escape>", lambda _: root.attributes("-fullscreen", False))
     root.bind("<F11>", toggle_fullscreen)
-    root.bind("<Control-q>", lambda _: root.destroy())
+    root.bind("<Control-q>", lambda _: shutdown())
 
     # Subtle fade-in when the window manager supports alpha.
     try:

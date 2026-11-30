@@ -30,7 +30,7 @@ from database import DatabaseHandler
 from protocol import ProtocolError, ProtocolHandler, get_default_handler
 from vision import FaceDetector, FaceRecognizer
 
-HOST: Final = os.environ.get("VERITAG_HOST", "127.0.0.1")  # Must match the client's IP
+HOST: Final = os.environ.get("VERITAG_HOST", "0.0.0.0")  # Bind all interfaces; clients connect via VERITAG_HOST
 PORT: Final = int(os.environ.get("VERITAG_PORT", "5000"))
 CLIENT_TIMEOUT: Final = float(os.environ.get("VERITAG_CLIENT_TIMEOUT", "120"))
 ACTIVE_TIMEOUT: Final = float(os.environ.get("VERITAG_ACTIVE_TIMEOUT", "300"))
