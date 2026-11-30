@@ -15,7 +15,9 @@ from __future__ import annotations
 import base64
 import binascii
 import logging
+import math
 import os
+import re
 import socket
 import threading
 import time
@@ -43,6 +45,10 @@ MODELS_DIR: Final = ROOT / "models"
 ALLOWED_SUFFIXES: Final = {".jpg", ".jpeg", ".png"}
 MAX_PHOTO_BYTES: Final = 8 * 1024 * 1024
 MAX_NAME_LENGTH: Final = 100
+MAX_DRAW_SEGMENTS: Final = 256
+MAX_DRAW_STROKES: Final = 2000
+MAX_DRAW_POINTS: Final = 4000
+DRAW_COLOR_RE: Final = re.compile(r"^#[0-9a-fA-F]{6}$")
 
 logger = logging.getLogger("veritag.server")
 
@@ -58,6 +64,15 @@ _database_lock = threading.Lock()
 # clears all sessions.
 _active_users: dict[int, float] = {}
 _active_lock = threading.Lock()
+
+# Shared FTC drawing board.  Coordinates are normalised to the field image so
+# every client renders the same trajectory regardless of its window size.  The
+# board is in-memory on purpose: restarting the server clears it, just like the
+# active-user sessions.
+_drawing_strokes: dict[str, dict[str, Any]] = {}
+_drawing_version = 0
+_drawing_order = 0
+_drawing_lock = threading.Lock()
 
 
 def get_database() -> DatabaseHandler:
@@ -289,6 +304,147 @@ def handle_logout(message: dict[str, Any]) -> dict[str, Any]:
     return {"ok": True, "message": "Signed out."}
 
 
+def _drawing_user_id(message: dict[str, Any]) -> int | None:
+    """Validate the ``user_id`` on a drawing request."""
+    try:
+        user_id = int(message.get("user_id"))
+    except (TypeError, ValueError):
+        return None
+    return user_id if get_database().get_user(user_id) is not None else None
+
+
+def _normalised_coordinate(value: Any) -> float | None:
+    """Clamp a JSON number to the 0..1 field coordinate range."""
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(number):
+        return None
+    return min(1.0, max(0.0, number))
+
+
+def handle_draw_segments(message: dict[str, Any]) -> dict[str, Any]:
+    """Append line segments from one client gesture to the shared board.
+
+    Each segment carries the same ``stroke_id`` for one continuous stroke, so
+    undo can remove the whole gesture instead of a single line fragment.
+    """
+    global _drawing_version, _drawing_order
+
+    user_id = _drawing_user_id(message)
+    if user_id is None:
+        return _fail("Unknown user identifier.")
+
+    raw_segments = message.get("segments")
+    if not isinstance(raw_segments, list) or not raw_segments:
+        return _fail("No drawing segments supplied.")
+    if len(raw_segments) > MAX_DRAW_SEGMENTS:
+        return _fail(f"Too many segments (maximum {MAX_DRAW_SEGMENTS}).")
+
+    parsed: list[dict[str, Any]] = []
+    for raw in raw_segments:
+        if not isinstance(raw, dict):
+            return _fail("Malformed drawing segment.")
+        stroke_id = str(raw.get("stroke_id", "")).strip()[:64]
+        color = raw.get("color")
+        if not stroke_id or not isinstance(color, str) or not DRAW_COLOR_RE.fullmatch(color):
+            return _fail("Malformed drawing segment.")
+        coords = tuple(_normalised_coordinate(raw.get(key)) for key in ("x1", "y1", "x2", "y2"))
+        if any(value is None for value in coords):
+            return _fail("Malformed drawing segment.")
+        parsed.append({"stroke_id": stroke_id, "color": color, "coords": coords})
+
+    with _drawing_lock:
+        for segment in parsed:
+            stroke_id = segment["stroke_id"]
+            stroke = _drawing_strokes.get(stroke_id)
+            if stroke is None:
+                if len(_drawing_strokes) >= MAX_DRAW_STROKES:
+                    oldest = min(_drawing_strokes.values(), key=lambda item: item["order"])
+                    _drawing_strokes.pop(oldest["id"], None)
+                stroke = {
+                    "id": stroke_id,
+                    "order": _drawing_order,
+                    "user_id": user_id,
+                    "color": segment["color"],
+                    "points": [],
+                }
+                _drawing_order += 1
+                _drawing_strokes[stroke_id] = stroke
+            if len(stroke["points"]) < MAX_DRAW_POINTS:
+                stroke["points"].append(list(segment["coords"]))
+        _drawing_version += 1
+        version = _drawing_version
+
+    return {"ok": True, "version": version}
+
+
+def handle_draw_undo(message: dict[str, Any]) -> dict[str, Any]:
+    """Remove the most recent shared stroke, or a specific one if requested."""
+    global _drawing_version
+
+    if _drawing_user_id(message) is None:
+        return _fail("Unknown user identifier.")
+
+    requested_id = message.get("stroke_id")
+    with _drawing_lock:
+        if requested_id is not None:
+            removed = _drawing_strokes.pop(str(requested_id), None) is not None
+        elif _drawing_strokes:
+            newest = max(_drawing_strokes.values(), key=lambda item: item["order"])
+            _drawing_strokes.pop(newest["id"], None)
+            removed = True
+        else:
+            removed = False
+        if removed:
+            _drawing_version += 1
+        version = _drawing_version
+
+    return {"ok": True, "version": version, "removed": removed}
+
+
+def handle_draw_clear(message: dict[str, Any]) -> dict[str, Any]:
+    """Erase the shared board for every connected client."""
+    global _drawing_version
+
+    if _drawing_user_id(message) is None:
+        return _fail("Unknown user identifier.")
+
+    with _drawing_lock:
+        _drawing_strokes.clear()
+        _drawing_version += 1
+        version = _drawing_version
+
+    return {"ok": True, "version": version}
+
+
+def handle_get_drawing(message: dict[str, Any]) -> dict[str, Any]:
+    """Return the full board when the caller's version is out of date."""
+    try:
+        since = int(message.get("version", -1))
+    except (TypeError, ValueError):
+        since = -1
+
+    with _drawing_lock:
+        version = _drawing_version
+        if since == version:
+            return {"ok": True, "version": version, "changed": False}
+        strokes = [
+            {
+                "id": stroke["id"],
+                "user_id": stroke["user_id"],
+                "color": stroke["color"],
+                "points": [list(point) for point in stroke["points"]],
+            }
+            for stroke in sorted(_drawing_strokes.values(), key=lambda item: item["order"])
+        ]
+
+    return {"ok": True, "version": version, "changed": True, "strokes": strokes}
+
+
 def handle_verify(message: dict[str, Any]) -> dict[str, Any]:
     """Verify that a recognized face ID matches the scanned AprilTag ID.
 
@@ -356,6 +512,14 @@ def _dispatch(message: dict[str, Any]) -> dict[str, Any]:
             return handle_heartbeat(message)
         if action == "logout":
             return handle_logout(message)
+        if action == "draw_segments":
+            return handle_draw_segments(message)
+        if action == "draw_undo":
+            return handle_draw_undo(message)
+        if action == "draw_clear":
+            return handle_draw_clear(message)
+        if action == "get_drawing":
+            return handle_get_drawing(message)
     except Exception:
         # A bug in one request must not take down the client thread silently.
         logger.exception("Unhandled error while processing action %r", action)

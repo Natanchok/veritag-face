@@ -62,6 +62,20 @@ the left and an editable field on the right. A session starts when a user
 verifies successfully, stays alive while the drawing screen sends heartbeats,
 and ends on **Back**, app close, or after `VERITAG_ACTIVE_TIMEOUT` seconds.
 
+### Shared drawing
+
+The drawing board is shared: when one signed-in user draws, every other
+drawing screen receives the same strokes. The server owns the board in memory
+and assigns a version to every change; each client polls for new versions and
+re-renders the board. Coordinates are normalised to the field image, so the
+trajectory lines up even when clients have different window sizes.
+
+**Undo** removes the most recent stroke for everyone, and **Clear** wipes the
+board for everyone. The board survives sign-outs but is cleared when the server
+restarts. Stroke batches are sent by a background thread, so drawing stays
+responsive. `VERITAG_DRAW_POLL_MS` controls how quickly other clients see new
+strokes (default `150` ms).
+
 ## Encryption (optional)
 
 By default traffic is plaintext so the local demo works out of the box.
@@ -88,6 +102,7 @@ Environment variables:
 | `VERITAG_DB` | `data/veritag.db` | Server database path |
 | `VERITAG_CLIENT_TIMEOUT` | `120` | Idle client timeout in seconds |
 | `VERITAG_ACTIVE_TIMEOUT` | `300` | How long a login stays "active" without a heartbeat |
+| `VERITAG_DRAW_POLL_MS` | `150` | How often a client checks for shared drawing updates |
 | `VERITAG_LOG_LEVEL` | `INFO` | Server log level |
 
 ## Security design

@@ -1,10 +1,12 @@
 import base64
 import json
 import os
+import queue
 import subprocess
 import sys
 import threading
 import tkinter as tk
+import uuid
 from pathlib import Path
 from tkinter import filedialog, font as tkfont
 
@@ -18,6 +20,10 @@ FIELD_IMAGE = ROOT / "data" / "Field.png"
 
 HOST = os.environ.get("VERITAG_HOST", "127.0.0.1")
 PORT = int(os.environ.get("VERITAG_PORT", "5000"))
+try:
+    DRAW_POLL_MS = max(50, int(os.environ.get("VERITAG_DRAW_POLL_MS", "150")))
+except ValueError:
+    DRAW_POLL_MS = 150
 
 if sys.platform == "win32":
     VENV_PYTHON = ROOT / ".venv" / "Scripts" / "python.exe"
@@ -458,80 +464,220 @@ def main():
     ftc_state = {
         "listbox": None,
         "canvas": None,
-        "strokes": [],
+        "board_strokes": [],
+        "local_strokes": {},
+        "drawing_version": -1,
+        "field_rect": None,
         "drawing": False,
-        "last": None,
+        "stroke_id": None,
+        "last_norm": None,
+        "last_pixel": None,
+        "drawing_job": None,
         "job": None,
         "field_image": None,
     }
+    drawing_queue: queue.Queue[dict] = queue.Queue()
     current_user = {"id": None, "name": None}
     pen_color = tk.StringVar(value=ACCENT)
     ftc_welcome_var = tk.StringVar(value="")
 
     def draw_field(canvas):
-        """Draw the scaled FTC field image behind the user's strokes."""
+        """Draw the scaled FTC field image and re-render shared strokes on it."""
         canvas.delete("field")
         width, height = canvas.winfo_width(), canvas.winfo_height()
-        if width < 20 or height < 20 or not FIELD_IMAGE.is_file():
-            return
-        try:
-            import cv2
-
-            field = cv2.imread(str(FIELD_IMAGE), cv2.IMREAD_UNCHANGED)
-            if field is None:
-                return
-            scale = min(width / field.shape[1], height / field.shape[0])
-            size = (max(1, int(field.shape[1] * scale)),
-                    max(1, int(field.shape[0] * scale)))
-            interpolation = cv2.INTER_AREA if scale < 1 else cv2.INTER_CUBIC
-            field = cv2.resize(field, size, interpolation=interpolation)
-            ok, encoded = cv2.imencode(".png", field)
-            if not ok:
-                return
-            photo = tk.PhotoImage(
-                data=base64.b64encode(encoded.tobytes()).decode("ascii")
-            )
-        except Exception as exc:
-            print(f"Could not load field image: {exc}")
+        if width < 20 or height < 20:
             return
 
-        # Keep a reference so Tk does not garbage-collect the image.
-        ftc_state["field_image"] = photo
-        canvas.create_image(width / 2, height / 2, image=photo, tags="field")
-        canvas.tag_lower("field")
+        # Without the field image, fall back to the whole canvas so the shared
+        # coordinate system still works.
+        rect = (0.0, 0.0, float(width), float(height))
+        photo = None
+        if FIELD_IMAGE.is_file():
+            try:
+                import cv2
+
+                field = cv2.imread(str(FIELD_IMAGE), cv2.IMREAD_UNCHANGED)
+                if field is not None:
+                    scale = min(width / field.shape[1], height / field.shape[0])
+                    size = (max(1, int(field.shape[1] * scale)),
+                            max(1, int(field.shape[0] * scale)))
+                    interpolation = cv2.INTER_AREA if scale < 1 else cv2.INTER_CUBIC
+                    field = cv2.resize(field, size, interpolation=interpolation)
+                    ok, encoded = cv2.imencode(".png", field)
+                    if ok:
+                        photo = tk.PhotoImage(
+                            data=base64.b64encode(encoded.tobytes()).decode("ascii")
+                        )
+                        x0, y0 = (width - size[0]) / 2, (height - size[1]) / 2
+                        rect = (x0, y0, float(size[0]), float(size[1]))
+            except Exception as exc:
+                print(f"Could not load field image: {exc}")
+                photo = None
+                rect = (0.0, 0.0, float(width), float(height))
+
+        if photo is not None:
+            # Keep a reference so Tk does not garbage-collect the image.
+            ftc_state["field_image"] = photo
+            canvas.create_image(width / 2, height / 2, image=photo, tags="field")
+        ftc_state["field_rect"] = rect
+        if canvas.find_withtag("field"):
+            canvas.tag_lower("field")
+        render_board()
+
+    def render_board():
+        """Re-create every shared stroke using the current field geometry."""
+        canvas = ftc_state["canvas"]
+        rect = ftc_state["field_rect"]
+        if canvas is None or rect is None:
+            return
+        x0, y0, field_w, field_h = rect
+        if field_w <= 0 or field_h <= 0:
+            return
+
+        canvas.delete("stroke")
+        stroke_ids = set()
+        for stroke in ftc_state["board_strokes"]:
+            stroke_id = str(stroke.get("id", ""))
+            stroke_ids.add(stroke_id)
+            color = stroke.get("color", ACCENT)
+            for point in stroke.get("points", []):
+                try:
+                    x1, y1, x2, y2 = (float(value) for value in point)
+                except (TypeError, ValueError):
+                    continue
+                canvas.create_line(
+                    x0 + x1 * field_w, y0 + y1 * field_h,
+                    x0 + x2 * field_w, y0 + y2 * field_h,
+                    fill=color, width=3,
+                    capstyle="round", smooth=True, tags="stroke",
+                )
+
+        # Local strokes are drawn immediately for responsiveness.  Once the
+        # server acknowledges them, drop the local copies to avoid duplicates.
+        for stroke_id, items in list(ftc_state["local_strokes"].items()):
+            if stroke_id in stroke_ids:
+                for item in items:
+                    canvas.delete(item)
+                del ftc_state["local_strokes"][stroke_id]
+        if canvas.find_withtag("field"):
+            canvas.tag_lower("field")
+
+    def point_on_field(event):
+        """Return (normalised x, y, pixel x, pixel y) for a pointer event."""
+        rect = ftc_state["field_rect"]
+        if rect is None:
+            return None
+        x0, y0, field_w, field_h = rect
+        if field_w <= 0 or field_h <= 0:
+            return None
+        nx = min(1.0, max(0.0, (event.x - x0) / field_w))
+        ny = min(1.0, max(0.0, (event.y - y0) / field_h))
+        return nx, ny, x0 + nx * field_w, y0 + ny * field_h
+
+    def queue_drawing(op, **payload):
+        """Hand a drawing operation to the network worker thread."""
+        if current_user["id"] is None:
+            return
+        drawing_queue.put({"op": op, "user_id": current_user["id"], "payload": payload})
+
+    def drawing_worker():
+        """Batch segments and send drawing operations without blocking the UI."""
+        pending = None
+        while True:
+            item = drawing_queue.get() if pending is None else pending
+            pending = None
+
+            # Drop operations left over from a session that has ended.
+            if item["user_id"] != current_user["id"]:
+                continue
+
+            if item["op"] == "segments":
+                segments = [item["payload"]]
+                while len(segments) < 64:
+                    try:
+                        following = drawing_queue.get_nowait()
+                    except queue.Empty:
+                        break
+                    if (following["op"] == "segments"
+                            and following["user_id"] == item["user_id"]):
+                        segments.append(following["payload"])
+                    else:
+                        pending = following
+                        break
+                message = {"action": "draw_segments",
+                           "user_id": item["user_id"], "segments": segments}
+            elif item["op"] == "undo":
+                message = {"action": "draw_undo", "user_id": item["user_id"]}
+            elif item["op"] == "clear":
+                message = {"action": "draw_clear", "user_id": item["user_id"]}
+            else:
+                continue
+
+            try:
+                response = request(HOST, PORT, message, timeout=3)
+                if not response.get("ok"):
+                    print(f"Drawing sync rejected: {response.get('message')}")
+            except Exception as exc:
+                print(f"Drawing sync failed: {exc}")
 
     def start_stroke(event):
+        point = point_on_field(event)
+        if point is None:
+            return
+        nx, ny, px, py = point
         ftc_state["drawing"] = True
-        ftc_state["last"] = (event.x, event.y)
+        ftc_state["stroke_id"] = uuid.uuid4().hex[:16]
+        ftc_state["last_norm"] = (nx, ny)
+        ftc_state["last_pixel"] = (px, py)
 
     def extend_stroke(event):
         if not ftc_state["drawing"]:
             return
         canvas = ftc_state["canvas"]
-        last = ftc_state["last"]
-        if canvas is not None and last is not None:
-            item = canvas.create_line(
-                last[0], last[1], event.x, event.y,
-                fill=pen_color.get(), width=3,
-                capstyle="round", smooth=True, tags="stroke",
-            )
-            ftc_state["strokes"].append(item)
-        ftc_state["last"] = (event.x, event.y)
+        point = point_on_field(event)
+        last_norm, last_pixel = ftc_state["last_norm"], ftc_state["last_pixel"]
+        if canvas is None or point is None or last_norm is None or last_pixel is None:
+            return
+
+        nx, ny, px, py = point
+        if abs(nx - last_norm[0]) + abs(ny - last_norm[1]) < 0.001:
+            return
+
+        color = pen_color.get()
+        item = canvas.create_line(
+            last_pixel[0], last_pixel[1], px, py,
+            fill=color, width=3, capstyle="round", smooth=True, tags="stroke",
+        )
+        stroke_id = ftc_state["stroke_id"]
+        ftc_state["local_strokes"].setdefault(stroke_id, []).append(item)
+        queue_drawing(
+            "segments", stroke_id=stroke_id, color=color,
+            x1=last_norm[0], y1=last_norm[1], x2=nx, y2=ny,
+        )
+        ftc_state["last_norm"] = (nx, ny)
+        ftc_state["last_pixel"] = (px, py)
 
     def end_stroke(_event):
         ftc_state["drawing"] = False
-        ftc_state["last"] = None
+        ftc_state["stroke_id"] = None
+        ftc_state["last_norm"] = None
+        ftc_state["last_pixel"] = None
 
     def undo_stroke():
-        canvas = ftc_state["canvas"]
-        if canvas is not None and ftc_state["strokes"]:
-            canvas.delete(ftc_state["strokes"].pop())
+        """Undo the most recent stroke for everyone (not just this client)."""
+        queue_drawing("undo")
 
     def clear_strokes():
+        """Clear the shared board for everyone and give instant local feedback."""
         canvas = ftc_state["canvas"]
         if canvas is not None:
             canvas.delete("stroke")
-        ftc_state["strokes"].clear()
+        ftc_state["local_strokes"].clear()
+        ftc_state["board_strokes"].clear()
+        # Force the next poll to fetch a fresh snapshot, even if the clear
+        # request failed and the server still has strokes.
+        ftc_state["drawing_version"] = -1
+        queue_drawing("clear")
 
     def send_logout(user_id):
         if user_id is None:
@@ -540,6 +686,62 @@ def main():
             request(HOST, PORT, {"action": "logout", "user_id": user_id}, timeout=2)
         except Exception:
             pass
+
+    def stop_polling():
+        """Cancel the active-user and shared-board poll loops."""
+        for key in ("job", "drawing_job"):
+            job = ftc_state[key]
+            if job is not None:
+                try:
+                    root.after_cancel(job)
+                except Exception:
+                    pass
+            ftc_state[key] = None
+
+    def clear_canvas_strokes():
+        canvas = ftc_state["canvas"]
+        if canvas is not None:
+            canvas.delete("stroke")
+        ftc_state["board_strokes"].clear()
+        ftc_state["local_strokes"].clear()
+        ftc_state["drawing_version"] = -1
+        ftc_state["drawing"] = False
+        ftc_state["stroke_id"] = None
+        ftc_state["last_norm"] = None
+        ftc_state["last_pixel"] = None
+
+    def sync_drawing():
+        """Fetch the shared board when the server's version has changed."""
+        if current_user["id"] is None:
+            return
+        try:
+            response = request(
+                HOST, PORT,
+                {"action": "get_drawing", "version": ftc_state["drawing_version"]},
+                timeout=2,
+            )
+        except Exception:
+            return
+        if not response.get("ok"):
+            return
+        try:
+            ftc_state["drawing_version"] = int(
+                response.get("version", ftc_state["drawing_version"])
+            )
+        except (TypeError, ValueError):
+            pass
+        if response.get("changed"):
+            strokes = response.get("strokes")
+            if isinstance(strokes, list):
+                ftc_state["board_strokes"] = strokes
+                render_board()
+
+    def poll_drawing():
+        """Keep every client's canvas in sync with the server's board."""
+        if current_user["id"] is None or ftc_state["listbox"] is None:
+            return
+        sync_drawing()
+        ftc_state["drawing_job"] = root.after(DRAW_POLL_MS, poll_drawing)
 
     def refresh_active_users():
         """Poll the server's active-user list and keep our session alive."""
@@ -566,11 +768,9 @@ def main():
 
     def sign_out():
         """End the session, stop polling, and return to the access menu."""
-        job = ftc_state["job"]
-        if job is not None:
-            root.after_cancel(job)
-        ftc_state["job"] = None
+        stop_polling()
         ftc_state["listbox"] = None
+        clear_canvas_strokes()
         send_logout(current_user["id"])
         current_user.update(id=None, name=None)
         show(menu)
@@ -579,25 +779,23 @@ def main():
 
     def shutdown():
         """Send logout (if signed in) before closing the app."""
-        job = ftc_state["job"]
-        if job is not None:
-            root.after_cancel(job)
+        stop_polling()
         send_logout(current_user["id"])
         root.destroy()
 
     def enter_ftc(user_id, name):
         """Show the drawing screen for the user who just logged in."""
+        stop_polling()
         current_user.update(id=user_id, name=name)
         ftc_welcome_var.set(
             f"Welcome, {name} (ID {user_id}) — draw a trajectory on the field."
         )
-        ftc_state["strokes"].clear()
-        ftc_state["drawing"] = False
-        ftc_state["last"] = None
+        clear_canvas_strokes()
         show(FTC)
         root.update_idletasks()
         draw_field(ftc_canvas)
         refresh_active_users()
+        poll_drawing()
 
     build_header(FTC, "FTC Trajectory Planner", on_back=sign_out)
     tk.Label(
@@ -681,6 +879,7 @@ def main():
 
     canvas.bind("<Configure>", layout)
 
+    threading.Thread(target=drawing_worker, name="veritag-draw", daemon=True).start()
     show(welcome)
 
     root.protocol("WM_DELETE_WINDOW", shutdown)
