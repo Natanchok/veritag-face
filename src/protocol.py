@@ -1,152 +1,111 @@
-"""Length-prefixed, optionally AES-GCM encrypted message protocol.
+"""Mandatory AES-256-GCM encrypted message protocol.
 
 Wire format (integers are big-endian)::
 
-    +----------------+-------------+-----------------------------+
-    | 4-byte length  | 1-byte flag | payload (length - 1 bytes)  |
-    +----------------+-------------+-----------------------------+
+    +---------------+---------+----------------+---------------------------+
+    | 4-byte length | version | 12-byte nonce  | ciphertext + 16-byte tag  |
+    +---------------+---------+----------------+---------------------------+
 
-``flag == 0`` means the payload is UTF-8 JSON.  ``flag == 1`` means the
-payload is ``12-byte nonce || AES-GCM ciphertext + tag``.
+``length`` counts the version byte and the encrypted payload.  ``version`` is
+currently ``2``.  Every frame is encrypted with AES-256-GCM; there is no
+plaintext frame flag and no configuration option that disables encryption.
 
-Encryption is optional: it is enabled automatically when the ``VERITAG_KEY``
-environment variable contains a base64 or hex encoded 16/24/32-byte key.  If
-the variable is unset, traffic stays plaintext so the local demo keeps
-working.  When a handler has a key it rejects plaintext frames, so both ends
-must be configured with the same key.
+The key is loaded from ``VERITAG_KEY`` (or the project ``.env`` file) when a
+:class:`ProtocolHandler` is created.  A missing or invalid key raises
+:class:`crypto.KeyConfigurationError`, so the application refuses to start
+instead of silently falling back to plaintext.
 
-All parsing errors are converted to :class:`ProtocolError`; callers (for
-example the server worker threads) can catch that single exception and close
-only the affected connection.
+All framing or decryption failures are converted to :class:`ProtocolError`.
+Callers (for example the server worker threads) catch that single exception
+and close only the affected connection.
 """
 
 from __future__ import annotations
 
-import base64
-import binascii
 import json
-import os
 import socket
 import struct
 import threading
 from collections.abc import Mapping
 from typing import Any, Final
 
+from crypto import (
+    NONCE_BYTES,
+    TAG_BYTES,
+    CryptoError,
+    KeyConfigurationError,
+    decrypt_message,
+    encrypt_message,
+    load_key,
+    validate_key,
+)
+
 MAX_MESSAGE_BYTES: Final = 64 * 1024 * 1024
-_HANDLER_VERSION: Final = 1
-_FLAG_PLAINTEXT: Final = 0
-_FLAG_AESGCM: Final = 1
-_AAD: Final = b"veritag-protocol-v1"
-_NONCE_BYTES: Final = 12
-_TAG_BYTES: Final = 16
-_VALID_KEY_LENGTHS: Final = (16, 24, 32)
+PROTOCOL_VERSION: Final = 2
+_MIN_FRAME_BODY: Final = 1 + NONCE_BYTES + TAG_BYTES
 
 
 class ProtocolError(Exception):
     """Raised when a frame is malformed, too large, or cannot be decrypted."""
 
 
-def _decode_key(raw: str) -> bytes:
-    """Decode a base64/URL-safe-base64/hex key from ``VERITAG_KEY``.
-
-    Args:
-        raw: Encoded key material.
-
-    Returns:
-        A 16, 24 or 32 byte AES key.
-
-    Raises:
-        ProtocolError: If the value cannot be decoded to a valid AES key.
-    """
-    padded = raw + "=" * (-len(raw) % 4)
-    candidates: list[bytes] = []
-
-    # Hex keys and base64 keys can look alike (hex uses only base64 alphabet
-    # characters).  Treat a 32/48/64 character all-hex value as hex first so a
-    # 16-byte key written as hex is not silently decoded as 24 bytes of base64.
-    if len(raw) in (32, 48, 64) and all(
-        character in "0123456789abcdefABCDEF" for character in raw
-    ):
-        candidates.append(bytes.fromhex(raw))
-
-    for decoder in (
-        lambda value: base64.b64decode(value, validate=True),
-        lambda value: base64.b64decode(value, altchars=b"-_", validate=True),
-    ):
-        try:
-            candidates.append(decoder(padded))
-        except (binascii.Error, ValueError):
-            continue
-
-    try:
-        candidates.append(bytes.fromhex(raw))
-    except ValueError:
-        pass
-
-    for key in candidates:
-        if len(key) in _VALID_KEY_LENGTHS:
-            return key
-
-    raise ProtocolError(
-        "VERITAG_KEY must be a base64, URL-safe base64 or hex encoded "
-        "16, 24 or 32 byte key"
-    )
-
-
 class ProtocolHandler:
-    """Encode and decode VeriTag frames over a stream socket.
+    """Encode and decode mandatory AES-256-GCM VeriTag frames.
 
     Args:
-        key: Optional raw AES key.  ``None`` disables encryption.
+        key: A raw 32-byte AES-256 key.  There is no plaintext mode.
         timeout: Optional socket timeout applied by :meth:`request` only.
     """
 
-    def __init__(self, key: bytes | None = None, *, timeout: float | None = None) -> None:
-        """Create a handler, optionally enabling AES-GCM with *key*."""
-        self._aead: Any | None = None
+    def __init__(
+        self,
+        key: bytes,
+        *,
+        timeout: float | None = None,
+    ) -> None:
+        """Create a handler using *key*; the key must be exactly 32 bytes."""
+        try:
+            self._key = validate_key(key)
+        except CryptoError as exc:
+            raise KeyConfigurationError(str(exc)) from exc
         self._timeout = timeout
 
-        if key is not None:
-            if len(key) not in _VALID_KEY_LENGTHS:
-                raise ValueError("AES key must be 16, 24 or 32 bytes")
-            try:
-                from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-            except ImportError as exc:  # pragma: no cover - depends on environment
-                raise ProtocolError(
-                    "The 'cryptography' package is required when VERITAG_KEY is set"
-                ) from exc
-            self._aead = AESGCM(key)
-
     @classmethod
-    def from_env(cls, variable: str = "VERITAG_KEY") -> "ProtocolHandler":
-        """Build a handler from an environment variable.
+    def from_env(
+        cls,
+        variable: str = "VERITAG_KEY",
+        *,
+        env_file: str | None = None,
+    ) -> "ProtocolHandler":
+        """Build a mandatory encrypted handler from the environment.
 
         Args:
-            variable: Name of the environment variable to read.
+            variable: Environment variable that holds the encoded key.
+            env_file: Optional explicit ``.env`` path, used by tests.
 
         Returns:
-            An encrypted handler when the variable is set, otherwise a
-            plaintext handler.
+            A handler configured with the shared 256-bit key.
+
+        Raises:
+            KeyConfigurationError: If the key is missing or invalid.
         """
-        raw = os.environ.get(variable, "").strip()
-        if not raw:
-            return cls()
-        return cls(_decode_key(raw))
+        return cls(load_key(variable, env_file=env_file))
 
     @property
     def encrypted(self) -> bool:
-        """Whether outgoing frames are encrypted."""
-        return self._aead is not None
+        """Encryption is mandatory, so this is always ``True``."""
+        return True
 
     def send(self, sock: socket.socket, message: Mapping[str, Any]) -> None:
-        """Serialise *message* and write one frame to *sock*.
+        """Serialise, encrypt and write one frame to *sock*.
 
         Args:
             sock: Connected stream socket.
             message: JSON-serialisable mapping.
 
         Raises:
-            ProtocolError: If the message cannot be serialised or is too big.
+            ProtocolError: If the message cannot be serialised, encrypted or
+                is too big.
             OSError: If the socket write fails.
         """
         try:
@@ -155,22 +114,19 @@ class ProtocolHandler:
         except (TypeError, ValueError) as exc:
             raise ProtocolError("Message is not JSON serialisable") from exc
 
-        if self._aead is not None:
-            nonce = os.urandom(_NONCE_BYTES)
-            payload = nonce + self._aead.encrypt(nonce, plaintext, _AAD)
-            flag = _FLAG_AESGCM
-        else:
-            payload = plaintext
-            flag = _FLAG_PLAINTEXT
+        try:
+            encrypted_payload = encrypt_message(plaintext, self._key)
+        except CryptoError as exc:
+            raise ProtocolError(f"Could not encrypt message: {exc}") from exc
 
-        frame_length = len(payload) + 1
-        if frame_length > MAX_MESSAGE_BYTES:
+        body = bytes((PROTOCOL_VERSION,)) + encrypted_payload
+        if len(body) > MAX_MESSAGE_BYTES:
             raise ProtocolError("Message too large")
 
-        sock.sendall(struct.pack("!I", frame_length) + bytes((flag,)) + payload)
+        sock.sendall(struct.pack("!I", len(body)) + body)
 
     def recv(self, sock: socket.socket) -> dict[str, Any]:
-        """Read and decode one frame from *sock*.
+        """Read, authenticate and decode one frame from *sock*.
 
         Args:
             sock: Connected stream socket.
@@ -179,8 +135,8 @@ class ProtocolHandler:
             The decoded JSON object.
 
         Raises:
-            ProtocolError: If the frame is malformed, oversized, encrypted
-                without a configured key, or cannot be decrypted.
+            ProtocolError: If the frame is malformed, oversized, uses an
+                unsupported protocol version, or cannot be authenticated.
             ConnectionError: If the peer closes the connection mid-frame.
             OSError: If the socket read fails.
         """
@@ -190,33 +146,18 @@ class ProtocolHandler:
         except struct.error as exc:  # pragma: no cover - defensive
             raise ProtocolError("Invalid frame header") from exc
 
-        if frame_length < 1 or frame_length > MAX_MESSAGE_BYTES:
+        if frame_length < _MIN_FRAME_BODY or frame_length > MAX_MESSAGE_BYTES:
             raise ProtocolError(f"Invalid frame length: {frame_length}")
 
         body = self._recv_exact(sock, frame_length)
-        flag, payload = body[0], body[1:]
+        version = body[0]
+        if version != PROTOCOL_VERSION:
+            raise ProtocolError(f"Unsupported protocol version: {version}")
 
-        if flag == _FLAG_PLAINTEXT:
-            if self._aead is not None:
-                raise ProtocolError("Plaintext frame rejected: encryption is required")
-            plaintext = payload
-
-        elif flag == _FLAG_AESGCM:
-            if self._aead is None:
-                raise ProtocolError("Encrypted frame received but no key is configured")
-            if len(payload) < _NONCE_BYTES + _TAG_BYTES:
-                raise ProtocolError("Encrypted payload is too short")
-            nonce = payload[:_NONCE_BYTES]
-            ciphertext = payload[_NONCE_BYTES:]
-            try:
-                plaintext = self._aead.decrypt(nonce, ciphertext, _AAD)
-            except Exception as exc:  # InvalidTag and backend errors
-                raise ProtocolError(
-                    "Could not decrypt frame (wrong key or corrupted data)"
-                ) from exc
-
-        else:
-            raise ProtocolError(f"Unknown frame flag: {flag}")
+        try:
+            plaintext = decrypt_message(body[1:], self._key)
+        except CryptoError as exc:
+            raise ProtocolError(f"Encrypted frame rejected: {exc}") from exc
 
         try:
             message = json.loads(plaintext.decode("utf-8"))
@@ -236,7 +177,9 @@ class ProtocolHandler:
             try:
                 chunk = sock.recv(remaining)
             except TimeoutError as exc:
-                raise ConnectionError("Connection timed out while receiving a frame") from exc
+                raise ConnectionError(
+                    "Connection timed out while receiving a frame"
+                ) from exc
             if not chunk:
                 raise ConnectionError("Connection closed while receiving a frame")
             chunks.append(chunk)
@@ -250,7 +193,7 @@ class ProtocolHandler:
         message: Mapping[str, Any],
         timeout: float = 15.0,
     ) -> dict[str, Any]:
-        """Open a short-lived connection, send one request and read the reply.
+        """Open a short-lived connection, send one encrypted request and reply.
 
         Args:
             host: Server hostname or IP address.
@@ -272,7 +215,11 @@ _default_handler_lock = threading.Lock()
 
 
 def get_default_handler() -> ProtocolHandler:
-    """Return the process-wide handler configured from ``VERITAG_KEY``."""
+    """Return the process-wide mandatory encryption handler.
+
+    Raises:
+        KeyConfigurationError: If ``VERITAG_KEY`` is missing or invalid.
+    """
     global _default_handler
     if _default_handler is None:
         with _default_handler_lock:
@@ -289,12 +236,12 @@ def reset_default_handler() -> None:
 
 
 def send_message(sock: socket.socket, message: Mapping[str, Any]) -> None:
-    """Backward-compatible wrapper around :meth:`ProtocolHandler.send`."""
+    """Send one encrypted message using the process-wide handler."""
     get_default_handler().send(sock, message)
 
 
 def recv_message(sock: socket.socket) -> dict[str, Any]:
-    """Backward-compatible wrapper around :meth:`ProtocolHandler.recv`."""
+    """Receive and decrypt one message using the process-wide handler."""
     return get_default_handler().recv(sock)
 
 
@@ -304,5 +251,5 @@ def request(
     message: Mapping[str, Any],
     timeout: float = 15.0,
 ) -> dict[str, Any]:
-    """Backward-compatible one-shot request helper."""
+    """Send one encrypted request using the process-wide handler."""
     return get_default_handler().request(host, port, message, timeout=timeout)

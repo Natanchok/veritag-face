@@ -25,7 +25,8 @@ import cv2
 import numpy as np
 import tkinter as tk
 
-from protocol import ProtocolError, ProtocolHandler
+from crypto import CryptoError
+from protocol import ProtocolHandler
 from vision import ArUcoDetector, CameraHandler, FaceDetector, FaceRecognizer
 
 if tuple(int(part) for part in cv2.__version__.split(".")[:2]) < (4, 8):
@@ -172,16 +173,17 @@ def main() -> int:
         ``0`` after a successful login, ``1`` when the camera is closed or
         the user cancels.
     """
+    try:
+        protocol = ProtocolHandler.from_env()
+    except CryptoError as exc:
+        raise RuntimeError(f"Encryption configuration error: {exc}") from exc
+
     for path in (YUNET_MODEL, SFACE_MODEL):
         if not Path(path).is_file():
             raise FileNotFoundError(f"Model not found: {path}")
 
     detector = FaceDetector(YUNET_MODEL)
     recognizer = FaceRecognizer(SFACE_MODEL)
-    try:
-        protocol = ProtocolHandler.from_env()
-    except ProtocolError as exc:
-        raise RuntimeError(f"Invalid VERITAG_KEY: {exc}") from exc
 
     try:
         known_users = fetch_users(protocol)

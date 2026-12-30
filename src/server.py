@@ -4,10 +4,11 @@ The server owns the SQLite database and the face-recognition models.  Each
 client is handled in its own daemon thread; a client that disconnects
 abruptly only terminates its own thread, never the accept loop.
 
-Protocol frames are decoded by :class:`protocol.ProtocolHandler`, which is
-optionally AES-GCM encrypted when ``VERITAG_KEY`` is set.  Malformed frames
-raise :class:`protocol.ProtocolError` and are answered with a best-effort
-error response before the connection is closed.
+Protocol frames are decoded by :class:`protocol.ProtocolHandler`, which always
+uses mandatory AES-256-GCM with the shared ``VERITAG_KEY``.  Malformed,
+unauthenticated or unsupported frames raise :class:`protocol.ProtocolError`;
+the affected connection is closed immediately and no unauthenticated data is
+processed.
 """
 
 from __future__ import annotations
@@ -28,6 +29,7 @@ from typing import Any, Final
 import cv2
 import numpy as np
 
+from crypto import CryptoError
 from database import DatabaseHandler
 from protocol import ProtocolError, ProtocolHandler, get_default_handler
 from vision import FaceDetector, FaceRecognizer
@@ -551,7 +553,7 @@ def handle_client(
     """
     try:
         handler = handler or get_default_handler()
-    except ProtocolError as exc:
+    except CryptoError as exc:
         logger.error("Cannot initialise the protocol handler: %s", exc)
         connection.close()
         return
@@ -566,11 +568,9 @@ def handle_client(
                 try:
                     message = handler.recv(connection)
                 except ProtocolError as exc:
+                    # Authentication/framing failed: never process partial
+                    # data, and never send anything back on this connection.
                     logger.warning("Protocol error from %s: %s", address, exc)
-                    try:
-                        handler.send(connection, _fail("Malformed or unauthorised request."))
-                    except (OSError, ProtocolError):
-                        pass
                     break
                 except ConnectionResetError:
                     logger.info("Client %s reset the connection", address)
@@ -616,14 +616,14 @@ def main() -> None:
         format="%(asctime)s %(levelname)s [%(threadName)s] %(message)s",
     )
 
+    try:
+        get_default_handler()
+    except CryptoError as exc:
+        logger.error("Encryption configuration error: %s", exc)
+        raise SystemExit(2) from exc
+
     database = init_db()
     get_models()
-
-    try:
-        protocol_handler = get_default_handler()
-    except ProtocolError as exc:
-        logger.error("Invalid VERITAG_KEY: %s", exc)
-        raise SystemExit(2) from exc
 
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
         server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -632,10 +632,7 @@ def main() -> None:
 
         logger.info("Socket server listening on %s:%s", HOST, PORT)
         logger.info("Database: %s", database.db_path)
-        logger.info(
-            "Transport: %s",
-            "AES-GCM" if protocol_handler.encrypted else "plaintext",
-        )
+        logger.info("Transport: AES-256-GCM (mandatory)")
 
         try:
             while True:

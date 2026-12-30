@@ -6,4 +6,8 @@ __pycache__/
 .vscode/
 *.db
 *.pem
+*.key
+# Shared AES-256-GCM key. Never commit real key material.
 .env
+.env.*
+!.env.example

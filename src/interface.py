@@ -10,7 +10,8 @@ import uuid
 from pathlib import Path
 from tkinter import filedialog, font as tkfont
 
-from protocol import request
+from crypto import CryptoError
+from protocol import get_default_handler, request
 
 # --- Configuration & Paths ---
 BASE_DIR = Path(__file__).parent.resolve()
@@ -194,6 +195,12 @@ def launch_script(status_var):
 
 
 def main():
+    try:
+        get_default_handler()
+    except CryptoError as exc:
+        print(f"Encryption configuration error: {exc}", file=sys.stderr)
+        raise SystemExit(2) from exc
+
     root = tk.Tk()
     root.title("VeriTag Face")
     root.configure(bg=BG)

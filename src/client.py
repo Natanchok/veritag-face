@@ -4,7 +4,8 @@ import sys
 import time
 from pathlib import Path
 
-from protocol import request
+from crypto import CryptoError
+from protocol import get_default_handler, request
 
 HOST = os.environ.get("VERITAG_HOST", "127.0.0.1")  # Must match the server's IP
 PORT = int(os.environ.get("VERITAG_PORT", "5000"))
@@ -30,14 +31,20 @@ def connect_with_retry(timeout=15.0):
 
 def main():
     try:
+        get_default_handler()
+    except CryptoError as exc:
+        print(f"Encryption configuration error: {exc}", file=sys.stderr)
+        return 1
+
+    try:
         response = connect_with_retry()
     except Exception as exc:
         print(f"Could not reach server at {HOST}:{PORT}: {exc}")
-        return
+        return 1
 
     if response.get("command") != "open_interface":
         print(f"Unexpected server response: {response}")
-        return
+        return 1
 
     print(f"Command received. Opening {INTERFACE_SCRIPT.name} locally...")
 
@@ -54,7 +61,8 @@ def main():
         env=env,
     )
     process.wait()
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
